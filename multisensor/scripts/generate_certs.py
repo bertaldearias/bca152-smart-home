@@ -4,10 +4,15 @@ Import("env")
 import os
 import subprocess
 
-build_dir = env.subst("$BUILD_DIR")
+# Always use an absolute build directory
+build_dir = os.path.abspath(env.subst("$BUILD_DIR"))
+
 ninja_exe = os.path.join(
     os.path.expanduser("~"),
-    ".platformio", "packages", "tool-ninja", "ninja.exe"
+    ".platformio",
+    "packages",
+    "tool-ninja",
+    "ninja.exe"
 )
 
 certificates = [
@@ -21,17 +26,26 @@ def generate_certificates(source, target, env):
     ninja_file = os.path.join(build_dir, "build.ninja")
 
     if not os.path.isfile(ninja_file):
-        raise RuntimeError("build.ninja not found")
+        raise RuntimeError(
+            f"build.ninja not found: {ninja_file}"
+        )
 
-    print("Generating RainMaker certificates before compilation...")
+    if not os.path.isfile(ninja_exe):
+        raise RuntimeError(
+            f"Ninja executable not found: {ninja_exe}"
+        )
+
+    print("Generating RainMaker certificates...")
+    print(f"Build directory: {build_dir}")
 
     subprocess.run(
         [ninja_exe, "-C", build_dir, *certificates],
         check=True
     )
 
-# Register actions for the actual Ninja object paths
+# Register certificate generation before RainMaker object compilation
 for certificate in certificates:
+
     object_file = os.path.join(
         build_dir,
         "esp-idf",
@@ -43,4 +57,7 @@ for certificate in certificates:
         certificate + ".obj"
     )
 
-    env.AddPreAction(object_file, generate_certificates)
+    env.AddPreAction(
+        object_file,
+        generate_certificates
+    )

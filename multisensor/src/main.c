@@ -7,9 +7,7 @@
 
 #include <esp_log.h>
 #include <esp_err.h>
-#include <esp_event.h>
 #include <nvs_flash.h>
-#include <esp_adc/adc_oneshot.h>
 
 #include <iot_button.h>
 #include <button_gpio.h>
@@ -22,12 +20,11 @@
 #include <esp_rmaker_ota.h>
 
 #include <app_network.h>
-#include "dht11.h"
+
+#include "sht31.h"
+#include "ldr.h"
 
 /* HARDWARE CONFIGURATION */
-
-#define DHT11_PIN GPIO_NUM_4
-#define LDR_ADC_CHANNEL ADC_CHANNEL_4  // GPIO5 on ESP32-S3
 
 #define WIFI_RESET_GPIO GPIO_NUM_0
 #define WIFI_RESET_BUTTON_TIMEOUT 3
@@ -40,11 +37,11 @@
 
 static const char *TAG = "MULTISENSOR";
 
+/* RAINMAKER PARAMETERS */
+
 static esp_rmaker_param_t *temperature_param;
 static esp_rmaker_param_t *humidity_param;
 static esp_rmaker_param_t *light_param;
-
-static adc_oneshot_unit_handle_t adc_handle;
 
 /* BOOT BUTTON INITIALIZATION */
 
@@ -96,9 +93,14 @@ static void sensor_task(void *arg)
 {
     vTaskDelay(pdMS_TO_TICKS(3000));
 
-    int last_reported_temperature = 0;
-    int last_reported_humidity = 0;
-    int last_reported_light = 0;
+    float temperature = 0.0f;
+    float humidity = 0.0f;
+
+    float last_reported_temperature = 0.0f;
+    float last_reported_humidity = 0.0f;
+
+    bool is_bright = false;
+    bool last_reported_light = false;
 
     bool temperature_reported = false;
     bool humidity_reported = false;
@@ -109,66 +111,47 @@ static void sensor_task(void *arg)
         pdMS_TO_TICKS(CLOUD_REPORT_INTERVAL_MS);
 
     while (1) {
-        int temperature = 0;
-        int humidity = 0;
-        int light_raw = 0;
 
-        bool dht_valid = false;
-        bool light_valid = false;
+        bool sht31_valid = false;
 
-        /* READ DHT11 */
+        /* READ SHT31 */
 
-        esp_err_t result = dht11_read(
-            DHT11_PIN,
+        esp_err_t result = sht31_read(
             &temperature,
             &humidity
         );
 
         if (result == ESP_OK) {
-            dht_valid = true;
+            sht31_valid = true;
 
             ESP_LOGI(
                 TAG,
-                "Temperature: %d C",
+                "Temperature: %.2f C",
                 temperature
             );
 
             ESP_LOGI(
                 TAG,
-                "Humidity: %d %%",
+                "Humidity: %.2f %%",
                 humidity
             );
         } else {
             ESP_LOGE(
                 TAG,
-                "DHT11 failed: %s",
+                "SHT31 read failed: %s",
                 esp_err_to_name(result)
             );
         }
 
-        /* READ LDR */
+        /* READ DIGITAL LDR */
 
-        esp_err_t adc_result = adc_oneshot_read(
-            adc_handle,
-            LDR_ADC_CHANNEL,
-            &light_raw
+        is_bright = ldr_is_bright();
+
+        ESP_LOGI(
+            TAG,
+            "Light Status: %s",
+            is_bright ? "Bright" : "Dark"
         );
-
-        if (adc_result == ESP_OK) {
-            light_valid = true;
-
-            ESP_LOGI(
-                TAG,
-                "Light Level (ADC): %d",
-                light_raw
-            );
-        } else {
-            ESP_LOGE(
-                TAG,
-                "LDR ADC failed: %s",
-                esp_err_to_name(adc_result)
-            );
-        }
 
         /* CHECK CLOUD REPORT INTERVAL */
 
@@ -184,14 +167,14 @@ static void sensor_task(void *arg)
 
             /* REPORT TEMPERATURE IF CHANGED */
 
-            if (dht_valid &&
+            if (sht31_valid &&
                 (!temperature_reported ||
                  temperature != last_reported_temperature)) {
 
                 esp_err_t report_result =
                     esp_rmaker_param_update_and_report(
                         temperature_param,
-                        esp_rmaker_float((float)temperature)
+                        esp_rmaker_float(temperature)
                     );
 
                 if (report_result == ESP_OK) {
@@ -208,14 +191,14 @@ static void sensor_task(void *arg)
 
             /* REPORT HUMIDITY IF CHANGED */
 
-            if (dht_valid &&
+            if (sht31_valid &&
                 (!humidity_reported ||
                  humidity != last_reported_humidity)) {
 
                 esp_err_t report_result =
                     esp_rmaker_param_update_and_report(
                         humidity_param,
-                        esp_rmaker_float((float)humidity)
+                        esp_rmaker_float(humidity)
                     );
 
                 if (report_result == ESP_OK) {
@@ -230,25 +213,26 @@ static void sensor_task(void *arg)
                 }
             }
 
-            /* REPORT LIGHT IF CHANGED */
+            /* REPORT LIGHT STATUS IF CHANGED */
 
-            if (light_valid &&
-                (!light_reported ||
-                 light_raw != last_reported_light)) {
+            if (!light_reported ||
+                is_bright != last_reported_light) {
 
                 esp_err_t report_result =
                     esp_rmaker_param_update_and_report(
                         light_param,
-                        esp_rmaker_int(light_raw)
+                        esp_rmaker_str(
+                            is_bright ? "Bright" : "Dark"
+                        )
                     );
 
                 if (report_result == ESP_OK) {
-                    last_reported_light = light_raw;
+                    last_reported_light = is_bright;
                     light_reported = true;
                 } else {
                     ESP_LOGW(
                         TAG,
-                        "Light report failed: %s",
+                        "Light status report failed: %s",
                         esp_err_to_name(report_result)
                     );
                 }
@@ -295,31 +279,17 @@ void app_main(void)
 
     init_wifi_reset_button();
 
-    /* ADC INITIALIZATION */
+    /* INITIALIZE SHT31 */
 
-    adc_oneshot_unit_init_cfg_t adc_config = {
-        .unit_id = ADC_UNIT_1
-    };
+    ESP_ERROR_CHECK(sht31_init());
 
-    ESP_ERROR_CHECK(
-        adc_oneshot_new_unit(
-            &adc_config,
-            &adc_handle
-        )
-    );
+    ESP_LOGI(TAG, "SHT31 initialized successfully");
 
-    adc_oneshot_chan_cfg_t channel_config = {
-        .atten = ADC_ATTEN_DB_12,
-        .bitwidth = ADC_BITWIDTH_DEFAULT
-    };
+    /* INITIALIZE LDR */
 
-    ESP_ERROR_CHECK(
-        adc_oneshot_config_channel(
-            adc_handle,
-            LDR_ADC_CHANNEL,
-            &channel_config
-        )
-    );
+    ESP_ERROR_CHECK(ldr_init());
+
+    ESP_LOGI(TAG, "Digital LDR initialized successfully");
 
     /* RAINMAKER INITIALIZATION */
 
@@ -376,14 +346,22 @@ void app_main(void)
         PROP_FLAG_READ
     );
 
-    /* LIGHT LEVEL PARAMETER */
+    /* LIGHT STATUS PARAMETER */
 
     light_param = esp_rmaker_param_create(
-        "Light Level (ADC)",
+        "Light Status",
         NULL,
-        esp_rmaker_int(0),
+        esp_rmaker_str("Unknown"),
         PROP_FLAG_READ
     );
+
+    if (!temperature_param ||
+        !humidity_param ||
+        !light_param) {
+
+        ESP_LOGE(TAG, "Failed to create RainMaker parameters");
+        return;
+    }
 
     /* ADD PARAMETERS */
 
@@ -435,7 +413,7 @@ void app_main(void)
 
     /* START SENSOR TASK */
 
-    xTaskCreate(
+    BaseType_t task_result = xTaskCreate(
         sensor_task,
         "sensor_task",
         4096,
@@ -443,4 +421,8 @@ void app_main(void)
         5,
         NULL
     );
+
+    if (task_result != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create sensor task");
+    }
 }
